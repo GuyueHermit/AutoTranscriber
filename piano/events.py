@@ -3,7 +3,8 @@ import numpy as np
 from scipy.ndimage import maximum_filter1d, uniform_filter1d, binary_closing
 from scipy.signal import find_peaks
 
-from .acoustics import FREQUENCIES, KEYS, HOP, RATE, partials
+from .pedal import infer_pedal
+from .acoustics import FREQUENCIES, KEYS, HOP, RATE, WINDOWS, partials
 
 DT = HOP / RATE
 
@@ -15,24 +16,159 @@ def runs(mask):
 
 def evidence(spec, act, cents):
     """Test solutions against measured partials, including weak bass fundamentals."""
-    freq = partials(cents)
-    index = np.rint(48 * np.log2(freq[:8] / FREQUENCIES[0])).astype(int)
+    index = _positions(cents)[:8]
     pad = np.vstack([maximum_filter1d(spec, 3, axis=0), np.zeros_like(spec[:1])])
     value = pad[np.minimum(index, len(spec))]
     strength = np.max(value, axis=0)
     supported = np.sum(value > .135 * strength, axis=0)
-    signal = (value[0] > .29 * strength) | (
-        (supported >= 3) & (value[0] + value[1] > .19 * strength))
+    signal = (value[0] > .20 * strength) | (
+        (supported >= 3) & (value[0] + value[1] > .14 * strength))
     # Higher partials left after a fixed dictionary fit can masquerade as notes.
     # Keep evidence of a separate attack or a substantial independent component.
     quality = act.copy()
     for step in (12, 19, 24, 28, 31, 34, 36):
         lower = act[:-step]
         ratio = .68 if step == 12 else .48
-        small = act[step:] < lower * ratio
+        # A subharmonic fit without a supported fundamental should not
+        # get to suppress the true pitch one or more octaves above it.
+        lower_supported = signal[:-step] & (value[0, :-step] > .07*strength[:-step])
+        small = (act[step:] < lower * ratio) & lower_supported
         quality[step:] = np.where(small, np.minimum(quality[step:], act[step:] * .18),
                                   quality[step:])
     return quality * signal
+
+
+def _recover(events, spec, act, anchors, novelty, cents, gate, sounding, rms):
+    """Look for quiet new attacks under the decay of an earlier chord.
+
+    Use positive spectral growth only during a continuous passage. Near a
+    strong bass attack the selective test is unreliable (many upper partials).
+    Boolean lookup tables keep the cost linear in recording length.
+    """
+    pos = _positions(cents)
+    blocked = np.zeros_like(act, dtype=bool)
+    recent = np.zeros_like(act, dtype=bool)
+    bass_attack = np.zeros_like(sounding)
+    scale = act.max()
+
+    def register(note):
+        a, b = (round(note[key]/DT) for key in ('start', 'end'))
+        k = note['pitch']-21
+        blocked[k, max(0, a-19):max(a+20, b)] = True
+        recent[k, max(0, a-16):a+17] = True
+        if k < 23:
+            bass_attack[max(0, a-11):a+12] = True
+
+    for note in events:
+        register(note)
+    for a in anchors:
+        if (a < 12 or a+7 >= len(novelty) or bass_attack[a] or
+                not sounding[a-10:a+5].all() or
+                rms[a-10:a-5].mean() < .095*rms[a:a+5].mean()):
+            continue
+        if (novelty[a] < 3 * np.median(novelty[a-10:a-2]) or
+                novelty[a] < .36 * novelty[max(0,a-55):a+55].max()):
+            continue
+        after = spec[:, a+2:a+12].mean(axis=1)
+        before = spec[:, a-10:a-3].mean(axis=1)
+        new = np.maximum(0, after - before)
+        peak = new.max()
+        if not peak or min(peak, before.max()) < .18 * after.max():
+            continue
+        pad = np.r_[maximum_filter1d(new, 3), 0.]
+        f, h2, h3, h4 = pad[np.minimum(pos[:4], len(new))]
+        level = act[:, a:a+11].max(axis=1)
+        # Seek a distinct fundamental in the treble, or three consecutive
+        # growing partials for a weak-fundamental bass.
+        bright = ((KEYS >= 57) & (level > .34*gate[a]) &
+                  (f > .105*peak) & (f > .55 * after[pos[0]]) &
+                  (f > .99*maximum_filter1d(new, 5)[pos[0]]) &
+                  (f > .64*maximum_filter1d(new, 9)[pos[0]]))
+        bass = ((h2 > .13*peak) & (h3 > .12*peak) & (h4 > .07*peak) &
+                (f > .025*peak) & (KEYS < 64) & (KEYS >= 41) & (level > .65*gate[a]))
+        for k in np.flatnonzero((bright | bass) & ~blocked[:, a]):
+            if f[k] < .24*peak and h2[k] < .20*peak and level[k] < .60*gate[a]:
+                continue
+            if np.any(abs(pos[1:, recent[:, a]] - pos[0, k]) <= 2):
+                continue
+            curve = act[k, a:a+200]
+            keep = (curve > max(.24*level[k], .22*gate[a])) & sounding[a:a+200]
+            if keep[:12].sum() < 6:
+                continue
+            gaps = np.flatnonzero(~_close(keep))
+            gaps = gaps[gaps > np.argmax(curve[:10])]
+            stop = int(a) + (int(gaps[0]) if len(gaps) else len(curve))
+            if stop-a < 7:
+                continue
+            note = dict(pitch=int(KEYS[k]), start=round(int(a)*DT, 5), end=round(stop*DT, 5),
+                        confidence=round(float(level[k]/(level[k]+gate[a])), 4),
+                        velocity=int(20+95*np.sqrt(level[k]/scale)))
+            register(note)
+            events.append(note)
+
+
+def _join_decay(events, spec, cents):
+    """A new chord can change the fit without striking an existing key.
+
+    Merge adjacent pieces only if the measured partials are all fading.
+    A growing weaker partial is sufficient to preserve a soft restrike.
+    """
+    pos = _positions(cents)
+    previous = {}
+    kept = []
+    for note in sorted(events, key=lambda n: (n['start'], n['pitch'])):
+        pitch = note['pitch']
+        old = previous.get(pitch)
+        a = round(note['start']/DT)
+        if old and note['start'] <= old['end']+.04 and a >= 9 and a+3 < spec.shape[1]:
+            bins = pos[:5, pitch-21]
+            bins = bins[bins < len(spec)]
+            index = np.clip(bins[:, None] + np.arange(-1, 2), 0, len(spec)-1)
+            band = spec[index, a-9:a+8].max(axis=1)
+            before = band[:, :7].mean(axis=1)
+            after = band[:, 11:].mean(axis=1)
+            if (np.linalg.norm(after) <= np.linalg.norm(before) and
+                    np.all(after <= 1.1*before + .04*before.max())):
+                old['end'] = max(old['end'], note['end'])
+                continue
+        kept.append(note)
+        previous[pitch] = note
+    return kept
+
+
+def _releases(events, act, sounding, duration):
+    """Track each note's own decay below the attack threshold, up to a restrike."""
+    next_onset = {}
+    floor = .004*act.max()
+    for note in reversed(events):
+        k = note['pitch'] - 21
+        a = round(note['start']/DT)
+        b = round(note['end']/DT)
+        limit = next_onset.get(k, len(sounding))
+        next_onset[k] = a
+        b = min(b, limit)
+        end = min(limit, b+100)
+        if a < b < end:
+            threshold = max(.16 * act[k, a:b].max(), floor)
+            keep = (act[k, b:end] > threshold) & sounding[b:end]
+            # Stop at three consecutive quiet frames. Padding also prevents
+            # extension beyond the last supported frame.
+            gaps = np.convolve(np.r_[~keep, True, True, True], np.ones(3), 'valid')
+            b += int(np.flatnonzero(gaps >= 3)[0])
+        note['end'] = round(min(b*DT, duration), 6)
+    return events
+
+
+def _positions(cents):
+    # Flattened tuning can put A0 below the measured grid. Never wrap around
+    # and read energy from the top of the spectrum.
+    return np.maximum(0, np.rint(48*np.log2(partials(cents)/FREQUENCIES[0])).astype(int))
+
+
+def _close(candidate):
+    # Zero padding preserves true boundary runs without filling an unrelated
+    # short gap at the beginning/end of a recording.
+    return binary_closing(np.pad(candidate, 4), structure=np.ones(4))[4:-4]
 
 
 def extract(spec, act, rms, novelty, cents, duration, sensitivity=1.):
@@ -45,24 +181,24 @@ def extract(spec, act, rms, novelty, cents, duration, sensitivity=1.):
     sounding = rms > max(.003 * global_rms, floor)
     # A near-flat spectrum is broadband noise, even after peak normalization.
     # Normalize each band by its effective noise bandwidth first.
-    from .acoustics import WINDOWS
     whitened = spec * np.sqrt(WINDOWS[:, None].astype(np.float32)) + 1e-10
     flatness = np.exp(np.mean(np.log(whitened), axis=0)) / whitened.mean(axis=0)
     sounding &= flatness < .72
     energy = maximum_filter1d(act.max(axis=0), 11)
     local = maximum_filter1d(energy, 81)
-    gate = np.maximum(.009 * act.max(), .033 * local + .108 * energy) / sensitivity
+    gate = np.maximum(.008 * act.max(), .027 * local + .087 * energy) / sensitivity
     curves = uniform_filter1d(evidence(spec, act, cents), 3, axis=1)
     anchors, _ = find_peaks(np.r_[0, novelty, 0], distance=5,
                             height=.045 * maximum_filter1d(np.r_[0, novelty, 0], 85))
     anchors = anchors - 1
     anchors = anchors[novelty[anchors] > .012 * novelty.max()]
+    scale = act.max()
     events = []
     for k, curve in enumerate(curves):
         if curve.max() < gate.min():
             continue
         candidate = (curve >= gate) & sounding
-        active = binary_closing(candidate, structure=np.ones(4), border_value=1) & sounding
+        active = _close(candidate) & sounding
         # Keep only closed runs that have independent raw support.
         rise = np.maximum(0, curve - np.pad(curve, (4, 0))[:len(curve)])
         peaks, _ = find_peaks(rise, distance=7, height=np.maximum(gate, curve*.36))
@@ -82,12 +218,12 @@ def extract(spec, act, rms, novelty, cents, duration, sensitivity=1.):
                 level = curve[begin:end].max()
                 if level < gate[begin:end].min() * 1.38:
                     continue
-                nearby = anchors[(anchors >= begin-4) &
-                                 (anchors <= min(end-2, begin + (10 if k < 28 else 5)))]
+                nearby = anchors[(anchors >= begin-7) &
+                                 (anchors <= min(end-2, begin + (11 if k < 36 else 5)))]
                 start = begin
                 if len(nearby):
                     start = int(nearby[np.argmax(novelty[nearby] / (3+abs(nearby-begin)))])
-                start = max(start, first-3, 0)
+                start = max(start, first-7, 0)
                 if events and events[-1]['pitch'] == k+21:
                     # A new onset can shorten but never extend a previous note.
                     if start*DT - events[-1]['start'] < .055:
@@ -98,9 +234,11 @@ def extract(spec, act, rms, novelty, cents, duration, sensitivity=1.):
                 confidence = level / (level + gate[begin:end].mean())
                 events.append(dict(pitch=int(KEYS[k]), start=round(start*DT, 5),
                                    end=round(min(end*DT, duration), 6),
-                                   velocity=int(np.clip(20+95*np.sqrt(level/act.max()), 1, 127)),
+                                   velocity=int(np.clip(20+95*np.sqrt(level/scale), 1, 127)),
                                    confidence=round(float(confidence), 4)))
-    return resolve(events, spec, cents, novelty, rms)
+    notes = resolve(events, spec, cents, novelty, rms)
+    _recover(notes, spec, act, anchors, novelty, cents, gate, sounding, rms)
+    return _releases(_join_decay(notes, spec, cents), act, sounding, duration)
 
 
 def resolve(events, spec, cents, novelty, rms):
@@ -113,7 +251,7 @@ def resolve(events, spec, cents, novelty, rms):
     if not events:
         return []
     freq = partials(cents)
-    pos = np.rint(48*np.log2(freq/27.5)).astype(int)
+    pos = _positions(cents)
     accepted = []
     impulses = maximum_filter1d(novelty, 9)
     local = maximum_filter1d(novelty, 131)
@@ -137,16 +275,34 @@ def resolve(events, spec, cents, novelty, rms):
         # with odd partials. An octave below a chord often has only even ones.
         prominent = np.sum(partial > .115 * strength)
         odd = np.sum(partial[2::2] > .14 * strength)
-        if f < .035*peak and (k > 20 or partial[1] < .12*strength or odd < 3):
+        # Bass strings can have a barely audible fundamental. Require
+        # consecutive partials, in particular the third, to resolve an octave.
+        bass = (k < 37 and f > .017*peak and partial[1] > .25*strength and
+                partial[2] > .23*strength and partial[3] > .13*strength)
+        if k >= 24 and f > .16 * strength:
+            center = pos[0,k]
+            if f < max(mag[center-2], mag[center+2]) and f < .94*mag[center-4:center+5].max():
+                continue
+        if k < 26 and f < .04*peak and partial[1] > .40*peak and partial[3] > .6*peak:
             continue
-        if f < .024*peak and partial[1] > .8*peak:
+        if not bass and f < .035*peak and (k > 20 or partial[1] < .12*strength or odd < 3):
             continue
-        if (f < .085*peak or f < .16*strength) and not (prominent >= 4 and odd >= 2):
+        if not bass and f < .024*peak and partial[1] > .8*peak:
+            continue
+        if not bass and (f < .085*peak or f < .16*strength) and not (prominent >= 4 and odd >= 2):
             continue
         near = band[max(0, pos[0, k]-4):pos[0, k]+5].max()
-        if f < .5 * near and odd < 2:
+        if not bass and f < .5 * near and odd < 2:
             continue
+        # In the undamped treble the hammer can excite many short, broad
+        # low-frequency resonances. Test their persistence after the impact.
+        if k < 73 and mag[300:].max() > mag[:295].max():
+            late = spec[:, a+12:min(a+24, len(rms))]
+            if late.size and late[max(0, pos[0,k]-1):pos[0,k]+2].mean(axis=1).max() < .40*peak:
+                continue
         if k < 26 and f > .5*strength and f < .9*near and odd < 2:
+            continue
+        if k >= 29 and f < .095 * strength:
             continue
         if k < 26 and span < 9 and f < .12*peak:
             continue
@@ -165,58 +321,36 @@ def resolve(events, spec, cents, novelty, rms):
             if note['start'] - other['start'] > .12:
                 break
             lower = other['pitch']-21
+            if lower == k-1 and note['start'] - other['start'] < .05:
+                if mag[pos[0,k]] < .72 * mag[pos[0,lower]]:
+                    reject = True
+                    break
             if lower >= k:
                 continue
             h = np.argmin(abs(pos[:, lower]-pos[0,k]))
             if h == 0 or abs(pos[h,lower]-pos[0,k]) > 2:
-                if lower < 23 and abs(freq[0,k]/freq[0,lower] - round(
-                        freq[0,k]/freq[0,lower])) < .22 and 12 < freq[0,k]/freq[0,lower] < 21:
+                ratio = freq[0,k]/freq[0,lower]
+                if (lower < 23 and 12 < ratio < 25 and
+                        f < 1.03 * band[pos[:8,lower]].max() and
+                        (abs(ratio - round(ratio)) < .45 or partial[1] < .12*f)):
                     reject = True
                     break
                 continue
             base = band[np.minimum(pos[:,lower],len(mag))]
             independent = (base[0] > .60*f and f > .92*base[0] and
                            partial[1] > .22*f and partial[2] > .13*f)
-            if h == 1 and independent:
+            series = (partial[1] > .32*f and partial[2] > .15*f and partial[3] > .10*f)
+            if h == 1 and (independent or (.48*f < base[0] <= f and series)):
                 continue
-            if h > 1 and f > .86*base.max() and partial[1] > .32*f and base[0] > .65*f:
+            if (h > 1 and f > .86*base.max() and partial[1] > .32*f and
+                    (base[0] > .65*f or (h <= 3 and base[0] > .45*f and series))):
                 continue
-            if f <= 1.03 * base.max():
+            # Compare high-order coincidences against the lower four
+            # partials only, except on deep bass with a strong upper spectrum.
+            support = base[:4] if h >= 4 and lower >= 23 else base
+            if f <= 1.03 * support.max():
                 reject = True
                 break
         if not reject:
             accepted.append(note)
     return accepted
-
-
-def infer_pedal(notes, duration):
-    """Infer likely CC64 regions from several overlapping, decaying cohorts.
-
-    Without sensors key-up and damped string release are not identifiable.
-    Treat this as a conservative suggestion, never extend a key to fill a gap.
-    """
-    size = int(np.ceil(duration / DT)) + 1
-    held = np.zeros(size, int)
-    late = np.zeros(size, int)
-    attacks = np.zeros(size, int)
-    for note in notes:
-        a, b = [int(round(note[key]/DT)) for key in ('start','end')]
-        held[a:b] += 1
-        late[a+38:b] += 1
-        attacks[a:a+22] += 1
-    likely = (held >= 5) & (late >= 2) & (attacks > 0)
-    regions = []
-    for i, j in runs(binary_closing(likely, structure=np.ones(24))):
-        if j-i < 8:
-            continue
-        a = max(0, i-16)
-        b = j
-        while b < min(size, j+110) and held[b] >= 3:
-            b += 1
-        if b-a < 25:
-            continue
-        if regions and a*DT <= regions[-1]['end']+.06:
-            regions[-1]['end'] = min(duration, b*DT)
-        else:
-            regions.append(dict(start=a*DT, end=min(duration, b*DT)))
-    return regions

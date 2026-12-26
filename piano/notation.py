@@ -6,7 +6,9 @@ metadata are relative to the recording. Only engraving trims leading silence.
 from collections import defaultdict
 from dataclasses import dataclass
 from math import ceil, isfinite
+from numbers import Integral
 from pathlib import Path
+import re
 import xml.etree.ElementTree as ET
 
 import numpy as np
@@ -55,7 +57,19 @@ def _tempo(times, weights):
         support = np.maximum.reduce([fit(1), .65 * fit(2), .46 * fit(3), .38 * fit(4)])
         scores += (support * np.exp(-.16 * (beats - 1).clip(min=0)) * w[:, None]).sum(0)
     scores *= np.exp(-.55 * np.log(bpm / 110.) ** 2)
-    return float(bpm[np.argmax(scores)])
+    best = int(np.argmax(scores))
+    # A quick, regular stream with systematically weaker intervening attacks
+    # is often a subdivision. Resolve close octave ties only with that evidence.
+    if bpm[best] >= 145 and len(times) >= 16:
+        half = int(np.argmin(abs(bpm - bpm[best] / 2)))
+        pairs = weights[:len(weights)//2*2].reshape(-1, 2)
+        contrast = (pairs[:, 0] - pairs[:, 1]) / np.maximum(.01, pairs.mean(axis=1))
+        regular = np.abs(np.diff(times) * bpm[best] / 60 - 1) < .15
+        if (regular.mean() >= .85 and abs(np.median(contrast)) > .18
+                and abs(np.sign(contrast).mean()) >= .75
+                and scores[half] >= .80 * scores[best]):
+            best = half
+    return float(bpm[best])
 
 
 def _clock(times, weights, end, tempo, fixed):
@@ -110,12 +124,22 @@ def _meter(positions, weights, override):
                 return num, den, phase
             continue
         hist = np.bincount(bins % length, weights=accents, minlength=length)
+        # Partial bars otherwise manufacture accents at the beginning. Count
+        # available eighth-note slots, including unplayed ones, for each bin.
+        slots = np.arange(length)
+        available = (bins[-1] - slots) // length - (bins[0] - 1 - slots) // length
+        hist /= np.maximum(available, 1)
         hist /= max(1e-6, hist.mean())
         for start in range(length):
             pattern = np.roll(hist, -start)
             strength = pattern[0] - pattern.mean()
             if den == 8 and num % 3 == 0 and num >= 6:
                 strength = .8 * strength + .95 * (pattern[3::3].mean() - 1)
+            if (num, den) == (2, 4) and positions[-1] - positions[0] >= 7:
+                # 4/4 can explain every two-beat accent equally well. Prefer
+                # 2/4 only if the alternating quarter beats really contrast.
+                if pattern[0] - pattern[2] > .35 and pattern[2] > .25:
+                    strength += .20
             # Discourage half-beat shifts and false pickups on sparse material.
             strength += prior + (.14 if start == phase % length else 0)
             if strength > best[0]:
@@ -205,6 +229,15 @@ class _Event:
     start: int
     end: int
     notes: list
+    next_key: int | None = None
+
+    def combine(self, other):
+        """Merge a simultaneous attack without sustaining over a re-strike."""
+        self.notes.extend(other.notes)
+        if other.next_key is not None:
+            self.next_key = min(self.next_key or other.next_key, other.next_key)
+        if self.next_key is not None:
+            self.end = min(self.end, self.next_key)
 
 
 def _quantize(groups, positions, ticks, hands, binary_only):
@@ -226,16 +259,30 @@ def _quantize(groups, positions, ticks, hands, binary_only):
 
     staffs = [[], []]
     prev = {}
+    coarse = [snap(t) for t in positions]
+    # Reserve 32nds for collisions on the 16th grid or a genuinely fast
+    # run. Include its first and last attacks so it doesn't spill into a bar.
+    fine = set()
+    for i in range(1, len(groups)):
+        if coarse[i] == coarse[i-1]:
+            fine.update((i-1, i))
+        if (i >= 2 and positions[i] - positions[i-2] < .36
+                and max(positions[i] - positions[i-1], positions[i-1] - positions[i-2]) < .21):
+            fine.update((i-2, i-1, i))
     for i, (group, position, split) in enumerate(zip(groups, positions, hands)):
-        dense = ((i and position - positions[i-1] < .21)
-                 or (i+1 < len(groups) and positions[i+1] - position < .21))
-        start = snap(position, dense)
+        start = snap(position, True) if i in fine else coarse[i]
+        for n in group:
+            earlier = prev.get(n["pitch"])
+            if earlier and earlier.start >= start:
+                step = 8 if earlier.start // Q * Q in triples else 3
+                start = earlier.start + step
         for j, n in enumerate(group):
             pitch = n["pitch"]
-            finish = max(start + (8 if start // Q * Q in triples else 3 if dense else 6),
-                         snap(ticks(n["end"])))
-            if pitch in prev and prev[pitch].start < start:
+            minimum = 8 if start // Q * Q in triples else 3 if i in fine or start % 6 else 6
+            finish = max(start + minimum, snap(ticks(n["end"])))
+            if pitch in prev:
                 prev[pitch].end = min(prev[pitch].end, start)
+                prev[pitch].next_key = start
             event = _Event(start, finish, [n])
             prev[pitch] = event
             staffs[int(j < split)].append(event)
@@ -250,16 +297,24 @@ def _quantize(groups, positions, ticks, hands, binary_only):
         for i, start in enumerate(starts):
             upcoming = starts[i+1] if i+1 < len(starts) else None
             chords = []
-            for event in sorted(by_time[start], key=lambda e: e.end):
+            for event in by_time[start]:
                 if (upcoming and abs(upcoming - event.end) <= 6
-                        and event.end - start >= .55 * (upcoming - start)):
+                        and (event.next_key is None or upcoming <= event.next_key)
+                        and (event.end >= upcoming - 3 or upcoming % 12 == 0)
+                        and event.end - start >= .60 * (upcoming - start)):
                     event.end = upcoming
-                chord = next((c for c in chords if abs(c.end - event.end) <= 3
-                              and all(n["pitch"] != event.notes[0]["pitch"] for n in c.notes)), None)
-                if chord:
-                    chord.notes.extend(event.notes)
-                else:
+            # Similar releases within one attack usually reflect decay.
+            # Don't merge a longer sustain that crosses the next attack.
+            for event in sorted(by_time[start], key=lambda e: e.end):
+                tolerance = 3 if upcoming and event.end > upcoming else 6
+                if not chords or event.end - shortest > tolerance:
                     chords.append(event)
+                    shortest = event.end
+                else:
+                    chord = chords[-1]
+                    if event.end % 12 == 0:
+                        chord.end = event.end
+                    chord.combine(event)
             for chord in sorted(chords, key=lambda c: -c.notes[0]["pitch"]):
                 voice = next((v for v in voices if v[-1].end <= start), None)
                 # Piano resonances can outlast the played keys. Keep the usual
@@ -270,7 +325,7 @@ def _quantize(groups, positions, ticks, hands, binary_only):
                                 and all(n["pitch"] not in pitches for n in v[-1].notes)]
                     if together:
                         closest = min(together, key=lambda c: abs(c.end - chord.end))
-                        closest.notes.extend(chord.notes)
+                        closest.combine(chord)
                         continue
                     ringing = [v for v in voices if v[-1].start < start]
                     if ringing:
@@ -284,7 +339,7 @@ def _quantize(groups, positions, ticks, hands, binary_only):
     return result, triples
 
 
-def _segments(start, stop, origin, triples, pulse):
+def _segments(start, stop, origin, triples, pulse, rest=False):
     while start < stop:
         beat = start // Q * Q
         if beat in triples:
@@ -298,7 +353,15 @@ def _segments(start, stop, origin, triples, pulse):
             within = (start - origin) % pulse
             if within:
                 remain = min(remain, pulse - within)
-            length = next(d for d in _LENGTHS if d <= remain)
+            if pulse == 36 and remain >= pulse:
+                # Dotted-quarter groups, never a half note across a 6/8 beat.
+                length = 72 if remain >= 72 else 36
+            elif rest:
+                # Read rests towards the next strong division. For instance,
+                # after a 16th, complete the eighth before resting an eighth.
+                length = next(d for d in _TYPES if d <= remain and (start - origin) % d == 0)
+            else:
+                length = next(d for d in _LENGTHS if d <= remain)
             yield start, length, False
         start += length
 
@@ -318,11 +381,15 @@ def _voice(measure, events, a, b, origin, staff, voice, key, triples, pulse, mul
         _add(n, "voice", voice)
         _add(n, "staff", staff)
         return
+    # A simultaneous triplet on another line must not split a held note or
+    # a full beat of silence into three tied eighths or three tuplet rests.
+    triples = {t // Q * Q for e in events for t in (e.start, e.end)
+               if t % Q and t // Q * Q in triples}
     cursor = a
     for event in events + [_Event(b, b, [])]:
         stop = min(event.end, b)
         for end, notes in ((max(cursor, event.start), []), (stop, event.notes)):
-            for t, d, triple in _segments(cursor, end, origin, triples, pulse):
+            for t, d, triple in _segments(cursor, end, origin, triples, pulse, not notes):
                 for i, data in enumerate(notes or [None]):
                     n = _add(measure, "note")
                     ties = []
@@ -342,6 +409,8 @@ def _voice(measure, events, a, b, origin, staff, voice, key, triples, pulse, mul
                             ties.append("start")
                     else:
                         _add(n, "rest")
+                        if multiple and voice not in (1, 5) and (cursor == a or end == b) and not triple:
+                            n.set("print-object", "no")
                     _add(n, "duration", d)
                     for tie in ties:
                         _add(n, "tie", type=tie)
@@ -367,6 +436,8 @@ def _voice(measure, events, a, b, origin, staff, voice, key, triples, pulse, mul
 
 
 def _header(title, key, num, den, tempo):
+    # XML 1.0 excludes control characters that can occur in filenames.
+    title = re.sub(r"[^\t\n\r\x20-\ud7ff\ue000-\ufffd\U00010000-\U0010ffff]", "\ufffd", str(title))
     root = ET.Element("score-partwise", version="4.0")
     _add(_add(root, "work"), "work-title", title)
     _add(root, "movement-title", title)
@@ -406,7 +477,8 @@ def write_musicxml(notes, pedals, path, *, tempo=None, meter=None, title="Piano"
     if tempo is not None and (not isfinite(tempo) or not 1 <= tempo <= 1000):
         raise ValueError("tempo must be between 1 and 1000 BPM")
     for n in notes:
-        if not (0 <= n["pitch"] <= 127 and 0 <= n["start"] < n["end"] < float("inf")):
+        if not (isinstance(n["pitch"], Integral) and 0 <= n["pitch"] <= 127
+                and 0 <= n["start"] < n["end"] < float("inf")):
             raise ValueError("invalid note pitch or times")
     groups, times, weights = _attacks(notes)
     fixed = tempo is not None
@@ -465,9 +537,9 @@ def write_musicxml(notes, pedals, path, *, tempo=None, meter=None, title="Piano"
                 q = p
                 while q < len(v) and v[q].start < b:
                     q += 1
-                if q > p or j == 0:
+                if q > p:
                     lines.append((j, v[p:q]))
-            for j, line in lines:
+            for j, line in lines or [(0, [])]:
                 if used:
                     _add(_add(m, "backup"), "duration", b-a)
                 voice = j + 1 + (max(4, len(staffs[0])) if s else 0)

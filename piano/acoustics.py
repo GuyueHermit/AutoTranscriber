@@ -3,7 +3,7 @@ from math import gcd
 
 import numpy as np
 from scipy.fft import rfft
-from scipy.ndimage import maximum_filter1d, uniform_filter1d
+from scipy.ndimage import maximum_filter1d, minimum_filter1d, uniform_filter1d
 from scipy.signal import resample_poly
 import soundfile as sf
 
@@ -67,6 +67,9 @@ def analyze(y):
 def tuning(spec):
     """Circular mean of sub-bin peak detuning, weighted toward midrange fundamentals."""
     band = spec[80:268, ::3]
+    # Hammer noise below an isolated treble note is a poor tuning reference.
+    if band.max() < .55 * spec[268:].max():
+        return 0.
     mid = band[1:-1]
     rows, cols = np.nonzero((mid > band[:-2]) & (mid >= band[2:]) &
                             (mid > max(1.e-8, spec.max() * .035)))
@@ -81,7 +84,10 @@ def tuning(spec):
 
 def partials(cents):
     # Stiff-string dispersion, normalized to the measured first partial.
-    f1 = 440. * 2 ** ((KEYS - 69 + cents / 100) / 12)
+    # Gradual treble stretch. Limit it to roughly one spectral bin to
+    # accommodate both stretched acoustic and equal-tempered digital pianos.
+    stretch = .28 * np.clip((KEYS - 84) / 24, 0., 1.)
+    f1 = 440. * 2 ** ((KEYS - 69 + cents / 100 + stretch) / 12)
     b = .00012 + .00020 * 2 ** ((KEYS - 65) / 9) + .00012 * 2 ** ((35 - KEYS) / 9)
     h = np.arange(1, 13)[:, None]
     return f1 * h * np.sqrt((1 + b * h ** 2) / (1 + b))
@@ -120,17 +126,24 @@ def _tail(x, adjoint=False):
 def solve(spec, cents, iterations=24, convolution=True):
     """Nonnegative FISTA with L1 activity and squared first differences.
 
-    A(H) = .44 W_attack H + W_decay (H * k). The Lipschitz bound uses
+    The attack and delayed paths have unit combined temporal gain. The bound uses
     ||k||_1 and the path-graph Laplacian bound 4. Overlap guards avoid
     independently restarting temporal optimization at visible chunk edges.
     """
     attack, tail = templates(cents)
-    if not convolution:
-        attack, tail = attack / .44, np.zeros_like(tail)
-    gram = (attack.T @ attack, attack.T @ tail, tail.T @ tail)
-    norm = lambda w: np.sqrt(max(0., np.linalg.eigvalsh(w)[-1]))
+    # Keep an immediate path for soft attacks and rapid changes of voicing.
+    # Scale the delayed path, its adjoint and the diagnostic fit together.
+    if convolution:
+        tail *= .5
+        attack *= .72
+        cross = attack.T @ tail
+        delayed_gram = tail.T @ tail
+    gram = attack.T @ attack
+    norm = np.sqrt(np.linalg.eigvalsh(gram)[-1])
+    if convolution:
+        norm += .56 * np.sqrt(np.linalg.eigvalsh(delayed_gram)[-1])
     smooth = .05
-    lip = float((.44 * norm(gram[0]) + .56 * norm(gram[2]))**2 + 4*smooth)
+    lip = float(norm**2 + 4*smooth)
     act = np.zeros((88, spec.shape[1]), np.float32)
     fit = np.zeros_like(spec)
     peak = spec.max()
@@ -139,13 +152,17 @@ def solve(spec, cents, iterations=24, convolution=True):
     for i in range(0, spec.shape[1], 1200):
         start = max(0, i-32)
         block = spec[:, start:i+1232]
-        linear = .44 * (attack.T @ block) + _tail(tail.T @ block, True)
+        linear = attack.T @ block
+        if convolution:
+            linear += _tail(tail.T @ block, True)
         lam = .044 * block.max(axis=0) + .0017 * peak
         x = z = np.zeros_like(linear)
         for step in range(iterations):
-            delayed = _tail(z)
-            grad = .44 * (.44 * (gram[0] @ z) + gram[1] @ delayed)
-            grad += _tail(.44 * (gram[1].T @ z) + gram[2] @ delayed, True)
+            grad = gram @ z
+            if convolution:
+                delayed = _tail(z)
+                grad += cross @ delayed
+                grad += _tail(cross.T @ z + delayed_gram @ delayed, True)
             diff = smooth * np.diff(z, axis=1)
             grad[:, :-1] -= diff
             grad[:, 1:] += diff
@@ -154,5 +171,29 @@ def solve(spec, cents, iterations=24, convolution=True):
             x = new
         a = slice(i-start, i-start+1200)
         act[:, i:i+1200] = x[:, a]
-        fit[:, i:i+1200] = .44 * (attack @ x[:, a]) + tail @ _tail(x)[:, a]
+        fit[:, i:i+1200] = attack @ x[:, a]
+        if convolution:
+            fit[:, i:i+1200] += tail @ _tail(x)[:, a]
+    return act, fit
+
+
+def solve_passages(spec, rms, cents, convolution=True):
+    """Crossfade two nonnegative fits using only the local acoustic context.
+
+    At an attack after silence use the static fit. Once energy has persisted
+    continuously for 350 ms, give more weight to the decaying templates.
+    Crossfade the reconstructed spectra with exactly the same weights.
+    """
+    if not convolution or not rms.max():
+        return solve(spec, cents, convolution=False)
+    quietest = minimum_filter1d(rms, 35, origin=17, mode='constant')
+    held = quietest > .018 * maximum_filter1d(rms, 75)
+    weights = uniform_filter1d(held.astype(np.float32), 11)
+    act, fit = solve(spec, cents, convolution=False)
+    if weights.any():
+        dynamic, delayed = solve(spec, cents)
+        for out, other in ((act, dynamic), (fit, delayed)):
+            out *= 1 - weights
+            other *= weights
+            out += other
     return act, fit

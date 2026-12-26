@@ -1,8 +1,8 @@
-"""AutoTranscriber 2.0 — offline solo piano transcription."""
-from .acoustics import RATE, FREQUENCIES, analyze, load, solve, tuning
+"""AutoTranscriber 2.1 — offline solo piano transcription."""
+from .acoustics import RATE, FREQUENCIES, analyze, load, solve, solve_passages, tuning
 from .events import extract, infer_pedal
 
-__version__ = '2.0.0'
+__version__ = '2.1.0'
 
 
 def transcribe(audio_path, *, sensitivity=1., cents=None, pedal=True, convolution=True):
@@ -16,8 +16,9 @@ def transcribe(audio_path, *, sensitivity=1., cents=None, pedal=True, convolutio
     spec, rms, novelty, times = analyze(y)
     if cents is None:
         cents = tuning(spec)
-    act, fit = solve(spec, cents, convolution=convolution)
+    act, fit = solve_passages(spec, rms, cents, convolution=convolution)
     notes = extract(spec, act, rms, novelty, cents, duration, sensitivity)
-    return dict(notes=notes, pedals=infer_pedal(notes, duration) if pedal else [],
+    pedals = infer_pedal(notes, duration, activation=act, times=times, rms=rms) if pedal else []
+    return dict(notes=notes, pedals=pedals,
                 duration=duration, tuning_cents=cents, times=times,
                 frequencies=FREQUENCIES, spectrum=spec, reconstruction=fit, activation=act)

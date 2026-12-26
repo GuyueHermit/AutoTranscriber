@@ -50,7 +50,7 @@
         <staff>1</staff>
         <sound tempo="92.25" />
       </direction>
-      <note dynamics="120">
+      <note dynamics="118">
         <pitch>
           <step>C</step>
           <octave>4</octave>
@@ -61,7 +61,7 @@
         <dot />
         <staff>1</staff>
       </note>
-      <note dynamics="114">
+      <note dynamics="111">
         <chord />
         <pitch>
           <step>E</step>
@@ -103,7 +103,7 @@
       </note>
     </measure>
     <measure number="2">
-      <note dynamics="113">
+      <note dynamics="111">
         <pitch>
           <step>G</step>
           <octave>3</octave>
@@ -114,7 +114,7 @@
         <dot />
         <staff>1</staff>
       </note>
-      <note dynamics="112">
+      <note dynamics="113">
         <chord />
         <pitch>
           <step>B</step>
@@ -126,7 +126,7 @@
         <dot />
         <staff>1</staff>
       </note>
-      <note dynamics="109">
+      <note dynamics="111">
         <chord />
         <pitch>
           <step>D</step>
@@ -156,7 +156,7 @@
       </note>
     </measure>
     <measure number="3">
-      <note dynamics="113">
+      <note dynamics="114">
         <pitch>
           <step>A</step>
           <octave>3</octave>
@@ -167,7 +167,7 @@
         <dot />
         <staff>1</staff>
       </note>
-      <note dynamics="114">
+      <note dynamics="118">
         <chord />
         <pitch>
           <step>C</step>
@@ -218,7 +218,7 @@
       <backup>
         <duration>48</duration>
       </backup>
-      <note dynamics="108">
+      <note dynamics="104">
         <pitch>
           <step>F</step>
           <octave>3</octave>
@@ -241,7 +241,7 @@
         <dot />
         <staff>2</staff>
       </note>
-      <note dynamics="111">
+      <note dynamics="112">
         <chord />
         <pitch>
           <step>C</step>

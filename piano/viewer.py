@@ -150,7 +150,7 @@ footer{line-height:1.9}#empty{color:#ffca91;padding-top:12px}
 </style></head><body>
 <main>
 <header><div><div class="brand"><span class="mark"><i></i><i></i><i></i><i></i></span>
-AUTOTRANSCRIBER 2.0　/　钢琴转录</div><h1>__TITLE__</h1></div>
+AUTOTRANSCRIBER 2.1　/　钢琴转录</div><h1>__TITLE__</h1></div>
 <div class="stats"><div><b id="duration"></b>时长</div><div><b id="count"></b>音符</div>
 <div><b id="holds"></b>延音踏板区间</div></div></header>
 <nav aria-label="时间范围">

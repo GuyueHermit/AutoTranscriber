@@ -13,8 +13,9 @@ import soundfile as sf
 
 import main
 from piano import transcribe
-from piano.acoustics import RATE, _tail, templates
-from piano.events import infer_pedal
+from piano.acoustics import RATE, _tail, solve, solve_passages, templates
+from piano.events import _join_decay, _positions, infer_pedal
+from prepare_stress import sample_attack
 
 
 def strike(pitch, length=.55):
@@ -65,6 +66,59 @@ class TestAcoustics(unittest.TestCase):
         self.assertEqual([n['pitch'] for n in notes], [69, 69])
         self.assertLess(notes[0]['end'], .55)
         self.assertAlmostEqual(notes[1]['start'], 2., delta=.03)
+
+    def test_distinct_harmonics_and_semitones(self):
+        for keys in ([52, 53], [76, 77], [45, 57, 69], [48, 55, 60, 64, 67]):
+            with self.subTest(keys=keys):
+                y = np.pad(sum(strike(p) for p in keys), 4800)
+                self.assertEqual(sorted(n['pitch'] for n in decode(y)['notes']), keys)
+
+    def test_stretched_treble_and_bounds(self):
+        for low in ([], [64]):
+            y = strike(108.42) + sum(strike(p) for p in low)
+            notes = decode(np.pad(y, 4800))['notes']
+            self.assertEqual(sorted(n['pitch'] for n in notes), low + [108])
+        self.assertEqual(_positions(-50)[0, 0], 0)
+
+    def test_soft_attack_over_decay(self):
+        y = np.pad(strike(60, 1.5), 4800)
+        soft = strike(74)
+        y[16800:16800+len(soft)] += .13 * soft
+        notes = decode(y)['notes']
+        self.assertEqual([n['pitch'] for n in notes], [60, 74])
+        self.assertAlmostEqual(notes[1]['start'], .70, delta=.04)
+        self.assertGreater(notes[0]['end'], notes[1]['end'])
+
+    def test_restrike_needs_local_growth(self):
+        spec = np.ones((405, 100))
+        def fragments():
+            return [dict(pitch=60, start=.1, end=.5), dict(pitch=60, start=.5, end=.9)]
+        spec[:, 50:] *= .7
+        self.assertEqual(_join_decay(fragments(), spec, 0.), [dict(pitch=60, start=.1, end=.9)])
+        spec[_positions(0.)[1, 39], 50:] = 1.4
+        self.assertEqual(_join_decay(fragments(), spec, 0.), fragments())
+
+    def test_passage_fit_and_diagnostics_use_same_blend(self):
+        rng = np.random.default_rng(12)
+        spectrum = rng.random((405, 92), dtype=np.float32)
+        rms = np.ones(92, np.float32)
+        static = solve(spectrum, 0., convolution=False)
+        dynamic = solve(spectrum, 0.)
+        combined = solve_passages(spectrum, rms, 0.)
+        disabled = solve_passages(spectrum, rms, 0., convolution=False)
+        for a, b, c, d in zip(static, dynamic, combined, disabled):
+            np.testing.assert_allclose(c[:, :20], a[:, :20])
+            np.testing.assert_allclose(c[:, -20:], b[:, -20:])
+            np.testing.assert_allclose(a, d)
+            self.assertTrue(np.all(c >= 0))
+
+    def test_soft_crop_ignores_dc_and_clicks(self):
+        y = np.pad(.02 * strike(57), (RATE//4, 0)) + .001
+        y[500] += .005
+        self.assertAlmostEqual(sample_attack(y, RATE)/RATE, .25, delta=.012)
+        for x in ([], np.zeros(4800), np.ones(4800), np.full(4800, np.nan)):
+            with self.assertRaises(ValueError):
+                sample_attack(x, RATE)
 
     def test_polyphony_and_static_ablation(self):
         y = np.pad(sum(strike(k) for k in [60, 64, 67, 71]), 4800)
