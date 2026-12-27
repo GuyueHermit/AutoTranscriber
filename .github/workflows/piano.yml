@@ -51,25 +51,39 @@ jobs:
                   z=b.score(ref,notes)
                   return [z['onset'][t] for t in ['tp','fp','fn']]+[round(100*z[m]['f1'],1) for m in b.METRICS]
               print('EVAL',key, 'density',round(pace.mean(),3), 'level',np.round(np.percentile(r/r.max(),[5,30,75]),3))
-              for sens in (1.,.8,.65,.5,1.25):
-                  notes=ev.extract(v,act,r,n,c,d,sens)
-                  print('TEST',sens,counts(notes))
-                  if sens==1:
-                      rr,ee=b._events(ref),b._events(notes)
-                      near=[min((x-t for x,q,y in ee if p==q and abs(x-t)<.19),key=abs,default=1.) for t,p,e in rr]
-                      print('TIMING',np.histogram(near,np.arange(-.19,.21,.02))[0].tolist())
-                      print('LAG', [len(b._matches(rr,[(x+shift/100,p,y) for x,p,y in ee])) for shift in [-9,-6,-3,0,3,6,9,12]])
-                      b.ONSET=.1
-                      print('TOL',counts(notes))
-                      b.ONSET=.05
-                      good=set(b._matches(rr,ee).values())
-                      for hit in [True,False]:
-                          group=[(x,p,y) for i,(x,p,y) in enumerate(ee) if (i in good)==hit]
-                          vals=[]
-                          for x,p,y in group:
-                              a=round(x*100);k=p-21
-                              ix=slice(max(0,a-2),a+10)
-                              vals.append([act[k,ix].max()/act[:,ix].max(),rise[k,ix].max()/max(1e-8,act[k,ix].max()),da[k,ix].max()/max(1e-8,da[:,ix].max()), n[max(0,a-2):a+3].max()/max(1e-9,np.median(n[max(0,a-12):a+12])), y-x])
-                          print('DIST',hit,np.round(np.percentile(vals,[15,50,85],axis=0),2).tolist())
+              notes=ev.extract(v,act,r,n,c,d,1.)
+              from scipy.ndimage import maximum_filter1d, uniform_filter1d
+              x=uniform_filter1d(v,3,axis=1)
+              # Compare the new attack against its local background; keep quieter
+              # chord members if a clear impulse and pitch growth coincide.
+              onset_median=ndi.median_filter(n,25)
+              pk=maximum_filter1d(n,7)
+              score=[]
+              for q in notes:
+                  a=round(q['start']*100);k=q['pitch']-21
+                  ix=slice(max(0,a-2),a+10)
+                  energy=act[k,ix].max()/max(1e-7,act[:,ix].max())
+                  grad=rise[k,ix].max()/max(1e-8,act[k,ix].max())
+                  impact=da[k,ix].max()/max(1e-8,da[:,ix].max())
+                  edge=pk[a]/max(onset_median[a],1e-8)
+                  score.append((a,energy,grad,impact,edge))
+              print('VAR','default',counts(notes))
+              for threshold in [1.35,1.6,1.9]:
+                  for style in [0,1]:
+                      choose=[]
+                      for q,(a,energy,grad,impact,edge) in zip(notes,score):
+                          strong=impact>.60 or energy>.65
+                          if style==0:
+                              keep=strong or (edge>threshold and grad>.52)
+                          else:
+                              keep=(energy+impact+.6*grad)*min(2.6,edge)>threshold*1.56
+                          if keep:choose.append(q)
+                      print('VAR',threshold,style,counts(choose))
+              old=ev._pace
+              for mode in ['medium','slow']:
+                  ev._pace=lambda _: np.clip((pace-.4)/.6,0.,1.) if mode=='medium' else pace*.35
+                  tmp=ev.extract(v,act,r,n,c,d,.8)
+                  print('VAR',mode,counts(tmp))
+              ev._pace=old
               ev.solve=orig
           PY
