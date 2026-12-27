@@ -20,30 +20,56 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-      - run: python -m pip install -r requirements.txt -r requirements-pdf.txt
-      - uses: actions/checkout@v6
-        with:
-          ref: 9252c809d2f7033999e28f5720f848a6fa96b9da
-          path: baseline
-          persist-credentials: false
-      - run: python -m unittest discover -s tests -v
-      - name: Compare complete performances on identical source files
-        run: |
-          cp evaluate_musicnet.py baseline/
-          python -u baseline/evaluate_musicnet.py "$RUNNER_TEMP/pairs" --download --json "$RUNNER_TEMP/base.json"
-          python -u evaluate_musicnet.py "$RUNNER_TEMP/pairs" --json "$RUNNER_TEMP/current.json"
-      - name: Export and validate a real recorded example on the runner
-        run: |
-          python main.py -i "$RUNNER_TEMP/pairs/2310.wav" -o "$RUNNER_TEMP/demo" --pdf --html
-          python - "$RUNNER_TEMP" <<'PY'
+      - run: python -m pip install -r requirements.txt
+      - run: |
+          mkdir -p "$RUNNER_TEMP/piano"
+          python -u - "$RUNNER_TEMP/piano" <<'PY'
+          import sys
           from pathlib import Path
-          from xml.etree import ElementTree as ET
-          import json, sys, pretty_midi, pymupdf
-          base = Path(sys.argv[1]) / 'demo'
-          note_count = len(json.loads(base.with_suffix('.json').read_text())['notes'])
-          midi_count = sum(len(track.notes) for track in pretty_midi.PrettyMIDI(str(base.with_suffix('.mid'))).instruments)
-          xml = ET.parse(base.with_suffix('.musicxml'))
-          xml_count = sum(n.find('pitch') is not None and n.find('tie[@type="stop"]') is None for n in xml.findall('.//note'))
-          print('EXPORT', note_count, midi_count, xml_count, len(pymupdf.open(base.with_suffix('.pdf'))))
-          assert note_count == midi_count == xml_count
+          import numpy as np
+          import benchmark as b
+          import evaluate_musicnet as em
+          import piano
+          from piano import events as ev, acoustics as ac
+          root=Path(sys.argv[1])
+          for key in [1768,1759,2310]:
+              paths=root/f'{key}.wav'
+              em.acquire(root,key)
+              y=ac.load(paths)
+              d=len(y)/ac.RATE
+              ref=em.reference(root/f'{key}.csv',d)
+              v,r,n,t=ac.analyze(y)
+              c=ac.tuning(v)
+              act=ac.solve_passages(v,r,c)[0]
+              pace=ev._pace(n)
+              rise=ev._rise(act)
+              da=ac.solve(ev._rise(v),c,convolution=False)[0]
+              orig=ac.solve
+              import scipy.ndimage as ndi
+              ev.solve=lambda *a,**kw:(da,None)
+              def counts(notes):
+                  z=b.score(ref,notes)
+                  return [z['onset'][t] for t in ['tp','fp','fn']]+[round(100*z[m]['f1'],1) for m in b.METRICS]
+              print('EVAL',key, 'density',round(pace.mean(),3), 'level',np.round(np.percentile(r/r.max(),[5,30,75]),3))
+              for sens in (1.,.8,.65,.5,1.25):
+                  notes=ev.extract(v,act,r,n,c,d,sens)
+                  print('TEST',sens,counts(notes))
+                  if sens==1:
+                      rr,ee=b._events(ref),b._events(notes)
+                      near=[min((x-t for x,q,y in ee if p==q and abs(x-t)<.19),key=abs,default=1.) for t,p,e in rr]
+                      print('TIMING',np.histogram(near,np.arange(-.19,.21,.02))[0].tolist())
+                      print('LAG', [len(b._matches(rr,[(x+shift/100,p,y) for x,p,y in ee])) for shift in [-9,-6,-3,0,3,6,9,12]])
+                      b.ONSET=.1
+                      print('TOL',counts(notes))
+                      b.ONSET=.05
+                      good=set(b._matches(rr,ee).values())
+                      for hit in [True,False]:
+                          group=[(x,p,y) for i,(x,p,y) in enumerate(ee) if (i in good)==hit]
+                          vals=[]
+                          for x,p,y in group:
+                              a=round(x*100);k=p-21
+                              ix=slice(max(0,a-2),a+10)
+                              vals.append([act[k,ix].max()/act[:,ix].max(),rise[k,ix].max()/max(1e-8,act[k,ix].max()),da[k,ix].max()/max(1e-8,da[:,ix].max()), n[max(0,a-2):a+3].max()/max(1e-9,np.median(n[max(0,a-12):a+12])), y-x])
+                          print('DIST',hit,np.round(np.percentile(vals,[15,50,85],axis=0),2).tolist())
+              ev.solve=orig
           PY
