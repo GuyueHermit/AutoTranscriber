@@ -24,18 +24,7 @@ jobs:
       - run: python evaluate_musicnet.py "$RUNNER_TEMP/ishizaka" --split dev --download
       - run: |
           python - "$RUNNER_TEMP/ishizaka" <<'PY'
-          import sys
-          import numpy as np
-          from pathlib import Path
-          from collections import Counter
-          from scipy.ndimage import maximum_filter1d, uniform_filter1d
-          from piano import acoustics as ac, events as ev
-          import evaluate_musicnet as em
-          import benchmark as b
-          
-          def compare(ref, notes):
-              s = b.score(ref,notes)
-              return [s['onset'][key] def strike_candidates(transient, env, peak, novelty, fraction, reject):
+          def strike_candidates(transient, env, peak, novelty, fraction, reject):
               local = maximum_filter1d(transient.max(axis=0), 25)
               wide = maximum_filter1d(local, 101)
               gate = fraction * (.7*local + .3*wide) + .006*peak
@@ -63,10 +52,33 @@ jobs:
                       used[p].append(n['start'])
               return out
           
+          def _pace(novelty):
+              """Estimate local attack density, counting block chords as one strike."""
+              # Require a transient above its neighbors. Smooth the count to avoid
+              # switching modes around the ends of a run or a short pause.
+              background = uniform_filter1d(novelty, 41)
+              peak = maximum_filter1d(novelty, 101)
+              anchors, _ = find_peaks(novelty, distance=7,
+                                      height=np.maximum(1.55*background, .15*peak))
+              hits = np.zeros_like(novelty, dtype=np.float32)
+              hits[anchors] = 1.
+              count = uniform_filter1d(hits, 151, mode='constant') * 151
+              return uniform_filter1d(np.clip((count-4)/4, 0., 1.), 31)
+          
           import inspect
-          base=inspect.getsource(ev.resolve)
-          original=ev.resolve
-          for key in ('tp','fp','fn')] + [round(s[m]['f1']*100,1) for m in b.METRICS]
+          from scipy.signal import find_peaks
+          import sys
+          import numpy as np
+          from pathlib import Path
+          from collections import Counter
+          from scipy.ndimage import maximum_filter1d, uniform_filter1d
+          from piano import acoustics as ac, events as ev
+          import evaluate_musicnet as em
+          import benchmark as b
+          
+          def compare(ref, notes):
+              s = b.score(ref,notes)
+              return [s['onset'][key] for key in ('tp','fp','fn')] + [round(s[m]['f1']*100,1) for m in b.METRICS]
           
           def details(ref,notes):
               r,e=b._events(ref), b._events(notes)
@@ -88,6 +100,8 @@ jobs:
               print('false note intervals',dist.most_common(10))
               print('durations',np.round(np.percentile([y-t for t,p,y in r],[10,50,90]),3),np.round(np.percentile([y-t for t,p,y in e],[10,50,90]),3))
           
+          base=inspect.getsource(ev.resolve)
+          original=ev.resolve
           for key in em.SPLITS['dev']:
               root=Path(sys.argv[1])
               y=ac.load(root/f'{key}.wav')
@@ -121,5 +135,15 @@ jobs:
                       exec(src,ev.__dict__)
                       new=test(act+gain*rise)
                       print('VAR',tag,gain,measure(new))
+                  ev.resolve=original
+          
+              pressure=_pace(n)
+              print('DENSITY',np.mean(pressure),np.percentile(pressure,[10,50,90]))
+              for factor in [.5,1.,1.5]:
+                  a=act+factor*rise*pressure
+                  for pname,src in [('standard',base), ('light',base.replace('if a >= 6:', 'if a >= 6 and pressure[a]<.5:').replace('> .12:', '> .06:')),('onset',base.replace('if a >= 6:', 'if a >= 6 and pressure[a]<.5:').replace('> .12:', '> .06:').replace('a+20)', 'a+11)').replace('min(span//3, 6)', 'min(span//3, 3)'))]:
+                      ev.pressure=pressure
+                      exec(src,ev.__dict__)
+                      print('SCORE',factor,pname,measure(test(a)))
                   ev.resolve=original
           PY
