@@ -35,7 +35,38 @@ jobs:
           
           def compare(ref, notes):
               s = b.score(ref,notes)
-              return [s['onset'][key] for key in ('tp','fp','fn')] + [round(s[m]['f1']*100,1) for m in b.METRICS]
+              return [s['onset'][key] def strike_candidates(transient, env, peak, novelty, fraction, reject):
+              local = maximum_filter1d(transient.max(axis=0), 25)
+              wide = maximum_filter1d(local, 101)
+              gate = fraction * (.7*local + .3*wide) + .006*peak
+              result = []
+              for k, row in enumerate(transient):
+                  idx, _ = ev.find_peaks(row, height=gate, distance=7, prominence=.45*gate)
+                  for peak_at in idx:
+                      a=int(peak_at)
+                      t=max(0,a-4)+np.argmax(novelty[max(0,a-4):a+1])
+                      if row[a] < .4 * env[k,a] or env[k,a] < .3*gate[a]:
+                          continue
+                      if reject and any(k>=h and transient[k-h,a] > mult*row[a] for h,mult in [(12,1.7),(19,1.5),(24,1.5),(28,1.4),(31,1.5)]):
+                          continue
+                      result.append(dict(pitch=int(k+21),start=round(float(t)*.01,4),end=round(float(t)*.01+.13,4)))
+              return result
+          
+          def plus(notes,more):
+              used={k:[] for k in range(21,109)}
+              out=list(notes)
+              for n in notes:used[n['pitch']].append(n['start'])
+              for n in more:
+                  p=n['pitch']
+                  if all(abs(x-n['start'])>.074 for x in used[p]):
+                      out.append(n)
+                      used[p].append(n['start'])
+              return out
+          
+          import inspect
+          base=inspect.getsource(ev.resolve)
+          original=ev.resolve
+          for key in ('tp','fp','fn')] + [round(s[m]['f1']*100,1) for m in b.METRICS]
           
           def details(ref,notes):
               r,e=b._events(ref), b._events(notes)
@@ -69,28 +100,26 @@ jobs:
                   return ev.extract(sp,a,r,n,c,dur,sens)
               print('EVAL',key,len(ref),round(c,2))
               notes=test()
-              details(ref,notes)
-              for sens in [.8,1,1.2,1.5]:
-                  print('sensitivity',sens,compare(ref,test(sens=sens)))
+              def delta(x,w):
+                  base=uniform_filter1d(x,5,axis=1)
+                  return np.maximum(0, base-np.pad(base,((0,0),(w,0)))[:,:x.shape[1]])
+              dv=delta(v,11)
+              da=ac.solve(dv,c,convolution=False)[0]
+              rise=delta(act,11)
+              env=uniform_filter1d(act,3,axis=1)
+              scale=act.max()
+              def measure(notes):
+                  return compare(ref,notes)
+              print('STAT',len(notes),np.percentile(np.diff(sorted(set(n['start'] for n in notes))),[10,50,75]),measure(notes))
           
-              def growth(x,w=8):
-                  base = uniform_filter1d(x,5,axis=1)
-                  return np.maximum(0, x - np.pad(base,((0,0),(w,0)))[:,:x.shape[1]])
-              for w in [7,12]:
-                  dv=growth(v,w)
-                  da=ac.solve(dv,c,convolution=False)[0]
-                  for gain in [.5,1.,2.]:
-                      for k,z in [('flux',da),('rise',growth(act,w))]:
-                          print(k,w,gain,compare(ref,test(act+gain*z)))
-                  print('spectral',w,compare(ref,test(da,v)),compare(ref,test(da,dv)))
-              print('no extend',end=' ')
-              orig=ev._releases
-              ev._releases=lambda notes,*args: notes
-              print(compare(ref,test()))
-              ev._releases=orig
-              print('without resolve',end=' ')
-              orig=ev.resolve
-              ev.resolve=lambda notes,*args: notes
-              print(compare(ref,test()))
-              ev.resolve=orig
+              for tag,trans in [('act',rise),('da',da),('both',.5*(rise+da))]:
+                  for cutoff in [.14,.24,.36,.5]:
+                      hits=strike_candidates(trans,env,scale,n,cutoff,True)
+                      print('TEST',tag,cutoff,measure(hits)[:4],measure(plus(notes,hits))[:4])
+              for gain in [0,1.2]:
+                  for tag,src in [('normal',base),('short',base.replace('> .12:', '> .045:')),('delay',base.replace('if a >= 6:', 'if False:')),('together',base.replace('if a >= 6:', 'if False:').replace('> .12:', '> .045:')),('none',base[:base.index('        # Reject late')]+'        accepted.append(note)\n    return accepted'),('freq',base.replace('if a >= 6:', 'if False:').replace('if span < 5', 'if span < 4').replace('> .12:', '> .045:'))]:
+                      exec(src,ev.__dict__)
+                      new=test(act+gain*rise)
+                      print('VAR',tag,gain,measure(new))
+                  ev.resolve=original
           PY
