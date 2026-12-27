@@ -1,8 +1,8 @@
-"""AutoTranscriber 2.1 — offline solo piano transcription."""
+"""AutoTranscriber 2.2 — offline solo piano transcription."""
 from .acoustics import RATE, FREQUENCIES, analyze, load, solve, solve_passages, tuning
 from .events import extract, infer_pedal
 
-__version__ = '2.1.0'
+__version__ = '2.2.0'
 
 
 def transcribe(audio_path, *, sensitivity=1., cents=None, pedal=True, convolution=True):

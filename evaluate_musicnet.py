@@ -1,7 +1,7 @@
 """Evaluate real solo performances against time-aligned MusicNet note labels.
 
 The engine reads audio only. Labels are used exclusively in the scorer.
-Download is opt-in and limited to seven public-domain Ishizaka performances.
+Download is opt-in and limited to ten public-domain piano performances.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -25,8 +25,10 @@ PIECES = {
     2207: ("BWV855 Fugue", 89), 2234: ("BWV856 Prelude", 64),
     2305: ("BWV859 Prelude", 65), 2247: ("BWV854 Fugue", 81),
     2303: ("BWV850 Prelude", 92),
+    1759: ("D958 III", 194), 1755: ("D784 II", 229), 1768: ("D664 II", 290),
 }
-SPLITS = {"dev": (2310, 2238, 2207), "test": (2234, 2305, 2247, 2303)}
+SPLITS = {"dev": (2310, 2238, 2207), "test": (2234, 2305, 2247, 2303),
+          "external": (1759, 1755, 1768)}
 SOURCE = ("https://huggingface.co/datasets/J1mmymm/MIMuT_Data_v2/resolve/main/"
           "data/musicnet_em/musicnet_yourmt3_16k/")
 
@@ -34,7 +36,7 @@ SOURCE = ("https://huggingface.co/datasets/J1mmymm/MIMuT_Data_v2/resolve/main/"
 def acquire(folder, key):
     if key not in PIECES:
         raise ValueError('Unknown performance')
-    group = 'test' if key == 2303 else 'train'
+    group = 'test' if key in (2303, 1759) else 'train'
     for section, ext in [('labels', 'csv'), ('data', 'wav')]:
         dest = folder / f'{key}.{ext}'
         if dest.exists():
@@ -43,8 +45,8 @@ def acquire(folder, key):
         for attempt in range(3):
             try:
                 with urlopen(url, timeout=35) as response:
-                    payload = response.read(12_000_001)
-                if len(payload) > 12_000_000 or not payload.startswith(
+                    payload = response.read(32_000_001)
+                if len(payload) > 32_000_000 or not payload.startswith(
                         b'RIFF' if ext == 'wav' else b'start_time'):
                     raise ValueError(f'Unexpected payload for {dest.name}')
                 with dest.open('xb') as out:
@@ -97,7 +99,7 @@ def measure(audio, labels):
 
 
 def run(folder, split='all', download=False):
-    keys = SPLITS['dev'] + SPLITS['test'] if split == 'all' else SPLITS[split]
+    keys = tuple(k for keys in SPLITS.values() for k in keys) if split == 'all' else SPLITS[split]
     if download:
         folder.mkdir(exist_ok=True, parents=True)
         with ThreadPoolExecutor(3) as pool:
@@ -110,7 +112,7 @@ def run(folder, split='all', download=False):
         if abs(info.duration - PIECES[key][1]) > 5:
             raise ValueError(f'Wrong recording or sample rate: {key}, {info.duration:.2f}s')
         labels = reference(csv_path, info.duration)
-        row = dict(id=key, split='dev' if key in SPLITS['dev'] else 'test',
+        row = dict(id=key, split=next(s for s in SPLITS if key in SPLITS[s]),
                    title=PIECES[key][0], duration=round(info.duration, 3),
                    samplerate=info.samplerate, reference_notes=len(labels),
                    audio_sha256=sha256(audio.read_bytes()).hexdigest(),
@@ -129,7 +131,7 @@ def run(folder, split='all', download=False):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('folder', type=Path)
-    parser.add_argument('--split', choices=['dev', 'test', 'all'], default='all')
+    parser.add_argument('--split', choices=[*SPLITS, 'all'], default='all')
     parser.add_argument('--download', action='store_true', help='Download only the selected WAV/CSV pairs')
     parser.add_argument('--json', type=Path)
     args = parser.parse_args()

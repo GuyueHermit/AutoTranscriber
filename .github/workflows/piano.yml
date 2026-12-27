@@ -20,133 +20,30 @@ jobs:
         with:
           python-version: '3.12'
           cache: pip
-      - run: python -m pip install -r requirements.txt
-      - run: python evaluate_musicnet.py "$RUNNER_TEMP/ishizaka" --split dev --download
-      - run: |
-          python - "$RUNNER_TEMP/ishizaka" <<'PY'
-          def strike_candidates(transient, env, peak, novelty, fraction, reject):
-              local = maximum_filter1d(transient.max(axis=0), 25)
-              wide = maximum_filter1d(local, 101)
-              gate = fraction * (.7*local + .3*wide) + .006*peak
-              result = []
-              for k, row in enumerate(transient):
-                  idx, _ = ev.find_peaks(row, height=gate, distance=7, prominence=.45*gate)
-                  for peak_at in idx:
-                      a=int(peak_at)
-                      t=max(0,a-4)+np.argmax(novelty[max(0,a-4):a+1])
-                      if row[a] < .4 * env[k,a] or env[k,a] < .3*gate[a]:
-                          continue
-                      if reject and any(k>=h and transient[k-h,a] > mult*row[a] for h,mult in [(12,1.7),(19,1.5),(24,1.5),(28,1.4),(31,1.5)]):
-                          continue
-                      result.append(dict(pitch=int(k+21),start=round(float(t)*.01,4),end=round(float(t)*.01+.13,4)))
-              return result
-          
-          def plus(notes,more):
-              used={k:[] for k in range(21,109)}
-              out=list(notes)
-              for n in notes:used[n['pitch']].append(n['start'])
-              for n in more:
-                  p=n['pitch']
-                  if all(abs(x-n['start'])>.074 for x in used[p]):
-                      out.append(n)
-                      used[p].append(n['start'])
-              return out
-          
-          def _pace(novelty):
-              """Estimate local attack density, counting block chords as one strike."""
-              # Require a transient above its neighbors. Smooth the count to avoid
-              # switching modes around the ends of a run or a short pause.
-              background = uniform_filter1d(novelty, 41)
-              peak = maximum_filter1d(novelty, 101)
-              anchors, _ = find_peaks(novelty, distance=7,
-                                      height=np.maximum(1.55*background, .15*peak))
-              hits = np.zeros_like(novelty, dtype=np.float32)
-              hits[anchors] = 1.
-              count = uniform_filter1d(hits, 151, mode='constant') * 151
-              return uniform_filter1d(np.clip((count-4)/4, 0., 1.), 31)
-          
-          import inspect
-          from scipy.signal import find_peaks
-          import sys
-          import numpy as np
+      - run: python -m pip install -r requirements.txt -r requirements-pdf.txt
+      - uses: actions/checkout@v6
+        with:
+          ref: 9252c809d2f7033999e28f5720f848a6fa96b9da
+          path: baseline
+          persist-credentials: false
+      - run: python -m unittest discover -s tests -v
+      - name: Compare complete performances on identical source files
+        run: |
+          cp evaluate_musicnet.py baseline/
+          python -u baseline/evaluate_musicnet.py "$RUNNER_TEMP/pairs" --download --json "$RUNNER_TEMP/base.json"
+          python -u evaluate_musicnet.py "$RUNNER_TEMP/pairs" --json "$RUNNER_TEMP/current.json"
+      - name: Export and validate a real recorded example on the runner
+        run: |
+          python main.py -i "$RUNNER_TEMP/pairs/2310.wav" -o "$RUNNER_TEMP/demo" --pdf --html
+          python - "$RUNNER_TEMP" <<'PY'
           from pathlib import Path
-          from collections import Counter
-          from scipy.ndimage import maximum_filter1d, uniform_filter1d
-          from piano import acoustics as ac, events as ev
-          import evaluate_musicnet as em
-          import benchmark as b
-          
-          def compare(ref, notes):
-              s = b.score(ref,notes)
-              return [s['onset'][key] for key in ('tp','fp','fn')] + [round(s[m]['f1']*100,1) for m in b.METRICS]
-          
-          def details(ref,notes):
-              r,e=b._events(ref), b._events(notes)
-              matched=b._matches(r,e)
-              ex=set(matched.values())
-              diffs=[]
-              for i,(t,p,end) in enumerate(r):
-                  poss=[x-t for x,q,y in e if q==p and abs(x-t)<.135]
-                  if poss:
-                      diffs.append(min(poss,key=abs))
-              print('Timing 10ms',np.histogram(diffs,np.arange(-.135,.14,.01))[0].tolist())
-              dist=Counter()
-              for j,(t,p,end) in enumerate(e):
-                  if j in ex:continue
-                  sim=[p-q for x,q,y in r if abs(x-t)<=.07]
-                  if any(x+.07<t<y+.06 and q==p for x,q,y in r):dist['tail']+=1
-                  elif sim:dist[min(sim,key=abs)]+=1
-                  else:dist['other']+=1
-              print('false note intervals',dist.most_common(10))
-              print('durations',np.round(np.percentile([y-t for t,p,y in r],[10,50,90]),3),np.round(np.percentile([y-t for t,p,y in e],[10,50,90]),3))
-          
-          base=inspect.getsource(ev.resolve)
-          original=ev.resolve
-          for key in em.SPLITS['dev']:
-              root=Path(sys.argv[1])
-              y=ac.load(root/f'{key}.wav')
-              dur=len(y)/ac.RATE
-              ref=em.reference(root/f'{key}.csv',dur)
-              v,r,n,t=ac.analyze(y)
-              c=ac.tuning(v)
-              act,fit=ac.solve_passages(v,r,c)
-              def test(a=act,sp=v,sens=1):
-                  return ev.extract(sp,a,r,n,c,dur,sens)
-              print('EVAL',key,len(ref),round(c,2))
-              notes=test()
-              def delta(x,w):
-                  base=uniform_filter1d(x,5,axis=1)
-                  return np.maximum(0, base-np.pad(base,((0,0),(w,0)))[:,:x.shape[1]])
-              dv=delta(v,11)
-              da=ac.solve(dv,c,convolution=False)[0]
-              rise=delta(act,11)
-              env=uniform_filter1d(act,3,axis=1)
-              scale=act.max()
-              def measure(notes):
-                  return compare(ref,notes)
-              print('STAT',len(notes),np.percentile(np.diff(sorted(set(n['start'] for n in notes))),[10,50,75]),measure(notes))
-          
-              pressure=_pace(n)
-              ev.pressure=pressure
-              ev.growth=rise
-              ev.maxrise=maximum_filter1d(rise.max(axis=0),17)
-              ev.env=env
-              ev.da=da
-              ev.maxda=maximum_filter1d(da.max(axis=0),17)
-          
-              for w in [9,13]:
-                  raw=delta(act,w)
-                  fresh=ac.solve(delta(v,w),c,convolution=False)[0]
-                  composite=.5*(raw+fresh)
-                  ev.growth=composite
-                  ev.maxrise=maximum_filter1d(composite.max(axis=0),17)
-                  for frac in [.25,.42,.60]:
-                      for gain in [.8,1.45]:
-                          src=base.replace('> .12:', '> (.06 if fast else .12):').replace('        start = min(len(rms)-1, a + min(span//3, 6))','        fast = pressure[a]>.45\n        start = min(len(rms)-1, a + min(span//3, 3 if fast else 6))').replace('a+20)','a+(11 if fast else 20))').replace('if a >= 6:', 'if a >= 6 and (not fast or growth[k,a:a+9].max()<'+str(frac)+'*maxrise[a]):')
-                          src=src.replace('        peak = mag.max()', '        if fast and a>=9:\n            mag = np.maximum(0,mag-.75*spec[:,a-9:a-2].mean(axis=1))\n        peak = mag.max()')
-                          exec(src,ev.__dict__)
-                          for tag,rx in [('a',raw), ('b',composite)]:
-                              tmp=test(act+gain*rx*pressure,sens=.9)
-                              print('VAR',w,frac,gain,tag,*measure(tmp))
-                  ev.resolve=original
+          from xml.etree import ElementTree as ET
+          import json, sys, pretty_midi, pymupdf
+          base = Path(sys.argv[1]) / 'demo'
+          note_count = len(json.loads(base.with_suffix('.json').read_text())['notes'])
+          midi_count = sum(len(track.notes) for track in pretty_midi.PrettyMIDI(str(base.with_suffix('.mid'))).instruments)
+          xml = ET.parse(base.with_suffix('.musicxml'))
+          xml_count = sum(n.find('pitch') is not None and n.find('tie[@type="stop"]') is None for n in xml.findall('.//note'))
+          print('EXPORT', note_count, midi_count, xml_count, len(pymupdf.open(base.with_suffix('.pdf'))))
+          assert note_count == midi_count == xml_count
           PY
