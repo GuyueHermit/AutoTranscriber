@@ -133,7 +133,7 @@ jobs:
               ev.env=env
               ev.da=da
               ev.maxda=maximum_filter1d(da.max(axis=0),17)
-              for f1 in [0.7,1.35]:
+              for f1 in [1.1]:
                   a=act+f1*rise*pressure
                   for s in [.88,1.0]:
                       for tag,expr in [('standard','True'),('growth','growth[k,a:a+9].max()<.24*maxrise[a]'),('dual','growth[k,a:a+9].max()+da[k,a:a+9].max()<.28*(maxrise[a]+maxda[a])')]:
@@ -146,7 +146,7 @@ jobs:
               for frac in [0.3,0.6,0.85]:
                   for tag,expr in [('keep','True'),('soft','growth[k,a:a+9].max()<.22*maxrise[a]'),('remove','False')]:
                       src=base.replace('> .12:', '> .06:').replace('a+20)', 'a+11)').replace('min(span//3, 6)', 'min(span//3, 3)').replace('if a >= 6:', 'if a >= 6 and ('+expr+'):')
-                      src=src.replace('        peak = mag.max()', '        if a>=9:\\n            mag = np.maximum(0,mag-'+str(frac)+'*spec[:,a-9:a-2].mean(axis=1))\\n        peak = mag.max()'.replace('\\n','\n'))
+                      src=src.replace('        peak = mag.max()', '        if a>=9:\n            mag = np.maximum(0,mag-'+str(frac)+'*spec[:,a-9:a-2].mean(axis=1))\\n        peak = mag.max()'.replace('\\n','\n'))
                       exec(src,ev.__dict__)
                       print('STAT',frac,tag,measure(test(act+rise*pressure,sens=.90)))
                   ev.resolve=original
