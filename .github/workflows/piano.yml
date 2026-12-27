@@ -22,3 +22,75 @@ jobs:
           cache: pip
       - run: python -m pip install -r requirements.txt
       - run: python evaluate_musicnet.py "$RUNNER_TEMP/ishizaka" --split dev --download
+      - run: |
+          python - "$RUNNER_TEMP/ishizaka" <<'PY'
+          import sys
+          import numpy as np
+          from pathlib import Path
+          from collections import Counter
+          from scipy.ndimage import maximum_filter1d, uniform_filter1d
+          from piano import acoustics as ac, events as ev
+          import evaluate_musicnet as em
+          import benchmark as b
+          
+          def compare(ref, notes):
+              s = b.score(ref,notes)
+              return [s['onset'][key] for key in ('tp','fp','fn')] + [round(s[m]['f1']*100,1) for m in b.METRICS]
+          
+          def details(ref,notes):
+              r,e=b._events(ref), b._events(notes)
+              matched=b._matches(r,e)
+              ex=set(matched.values())
+              diffs=[]
+              for i,(t,p,end) in enumerate(r):
+                  poss=[x-t for x,q,y in e if q==p and abs(x-t)<.135]
+                  if poss:
+                      diffs.append(min(poss,key=abs))
+              print('Timing 10ms',np.histogram(diffs,np.arange(-.135,.14,.01))[0].tolist())
+              dist=Counter()
+              for j,(t,p,end) in enumerate(e):
+                  if j in ex:continue
+                  sim=[p-q for x,q,y in r if abs(x-t)<=.07]
+                  if any(x+.07<t<y+.06 and q==p for x,q,y in r):dist['tail']+=1
+                  elif sim:dist[min(sim,key=abs)]+=1
+                  else:dist['other']+=1
+              print('false note intervals',dist.most_common(10))
+              print('durations',np.round(np.percentile([y-t for t,p,y in r],[10,50,90]),3),np.round(np.percentile([y-t for t,p,y in e],[10,50,90]),3))
+          
+          for key in em.SPLITS['dev']:
+              root=Path(sys.argv[1])
+              y=ac.load(root/f'{key}.wav')
+              dur=len(y)/ac.RATE
+              ref=em.reference(root/f'{key}.csv',dur)
+              v,r,n,t=ac.analyze(y)
+              c=ac.tuning(v)
+              act,fit=ac.solve_passages(v,r,c)
+              def test(a=act,sp=v,sens=1):
+                  return ev.extract(sp,a,r,n,c,dur,sens)
+              print('EVAL',key,len(ref),round(c,2))
+              notes=test()
+              details(ref,notes)
+              for sens in [.8,1,1.2,1.5]:
+                  print('sensitivity',sens,compare(ref,test(sens=sens)))
+          
+              def growth(x,w=8):
+                  base = uniform_filter1d(x,5,axis=1)
+                  return np.maximum(0, x - np.pad(base,((0,0),(w,0)))[:,:x.shape[1]])
+              for w in [7,12]:
+                  dv=growth(v,w)
+                  da=ac.solve(dv,c,convolution=False)[0]
+                  for gain in [.5,1.,2.]:
+                      for k,z in [('flux',da),('rise',growth(act,w))]:
+                          print(k,w,gain,compare(ref,test(act+gain*z)))
+                  print('spectral',w,compare(ref,test(da,v)),compare(ref,test(da,dv)))
+              print('no extend',end=' ')
+              orig=ev._releases
+              ev._releases=lambda notes,*args: notes
+              print(compare(ref,test()))
+              ev._releases=orig
+              print('without resolve',end=' ')
+              orig=ev.resolve
+              ev.resolve=lambda notes,*args: notes
+              print(compare(ref,test()))
+              ev.resolve=orig
+          PY
