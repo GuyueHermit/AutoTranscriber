@@ -4,7 +4,7 @@ from scipy.ndimage import maximum_filter1d, uniform_filter1d, binary_closing
 from scipy.signal import find_peaks
 
 from .pedal import infer_pedal
-from .acoustics import FREQUENCIES, KEYS, HOP, RATE, WINDOWS, partials
+from .acoustics import FREQUENCIES, KEYS, HOP, RATE, WINDOWS, partials, solve
 
 DT = HOP / RATE
 
@@ -171,6 +171,30 @@ def _close(candidate):
     return binary_closing(np.pad(candidate, 4), structure=np.ones(4))[4:-4]
 
 
+def _pace(novelty):
+    """Estimate local attack density, counting block chords as one strike."""
+    # Require a transient above its neighbors. Smooth the count to avoid
+    # switching modes around the ends of a run or a short pause.
+    background = uniform_filter1d(novelty, 41)
+    peak = maximum_filter1d(novelty, 101)
+    anchors, _ = find_peaks(novelty, distance=7,
+                            height=np.maximum(1.55*background, .15*peak))
+    hits = np.zeros_like(novelty, dtype=np.float32)
+    hits[anchors] = 1.
+    count = uniform_filter1d(hits, 151, mode='constant') * 151
+    # Isolated chords and room reflections should not enable the dense
+    # decoder. Require sustained activity above four attacks per second.
+    return uniform_filter1d(np.clip((count-6)/2, 0., 1.), 31)
+
+
+def _rise(x, lag=13):
+    """Positive change of the smoothed envelope, without circular wrap."""
+    smooth = uniform_filter1d(x, 5, axis=1)
+    out = np.zeros_like(x)
+    out[:, lag:] = np.maximum(smooth[:, lag:] - smooth[:, :-lag], 0.)
+    return out
+
+
 def extract(spec, act, rms, novelty, cents, duration, sensitivity=1.):
     if not act.max():
         return []
@@ -184,9 +208,26 @@ def extract(spec, act, rms, novelty, cents, duration, sensitivity=1.):
     whitened = spec * np.sqrt(WINDOWS[:, None].astype(np.float32)) + 1e-10
     flatness = np.exp(np.mean(np.log(whitened), axis=0)) / whitened.mean(axis=0)
     sounding &= flatness < .72
+    # In a rapid passage, a held string can be louder than the next
+    # hammer strike. Accentuate positive growth without changing the
+    # physical activation used for reconstruction and pedal estimation.
+    pace = _pace(novelty)
+    growth = _rise(act)
+    if pace.max() > .45:
+        # A rise in the fit can be caused by a neighboring key stopping.
+        # Cross-check it against a second fit of the actual spectral change.
+        delta = solve(_rise(spec), cents, convolution=False)[0]
+        joint = .5 * (growth + delta)
+        del delta
+    else:
+        joint = growth
+    act = act + 1.45 * joint * pace
     energy = maximum_filter1d(act.max(axis=0), 11)
     local = maximum_filter1d(energy, 81)
     gate = np.maximum(.008 * act.max(), .027 * local + .087 * energy) / sensitivity
+    # Raising growth alone also amplifies spurious peaks in reverberant
+    # passages. Raise the activity floor gradually with the same envelope.
+    gate /= 1 - .16 * pace
     curves = uniform_filter1d(evidence(spec, act, cents), 3, axis=1)
     anchors, _ = find_peaks(np.r_[0, novelty, 0], distance=5,
                             height=.045 * maximum_filter1d(np.r_[0, novelty, 0], 85))
@@ -236,12 +277,12 @@ def extract(spec, act, rms, novelty, cents, duration, sensitivity=1.):
                                    end=round(min(end*DT, duration), 6),
                                    velocity=int(np.clip(20+95*np.sqrt(level/scale), 1, 127)),
                                    confidence=round(float(confidence), 4)))
-    notes = resolve(events, spec, cents, novelty, rms)
+    notes = resolve(events, spec, cents, novelty, rms, pace, joint)
     _recover(notes, spec, act, anchors, novelty, cents, gate, sounding, rms)
     return _releases(_join_decay(notes, spec, cents), act, sounding, duration)
 
 
-def resolve(events, spec, cents, novelty, rms):
+def resolve(events, spec, cents, novelty, rms, pace, growth):
     """Check for independent attacks and corroborating partials in context.
 
     The onset dictionary cannot represent every timbre. A group of simultaneous
@@ -253,6 +294,7 @@ def resolve(events, spec, cents, novelty, rms):
     freq = partials(cents)
     pos = _positions(cents)
     accepted = []
+    strongest = maximum_filter1d(growth.max(axis=0), 17)
     impulses = maximum_filter1d(novelty, 9)
     local = maximum_filter1d(novelty, 131)
     for note in sorted(events, key=lambda n: n['start']):
@@ -261,9 +303,15 @@ def resolve(events, spec, cents, novelty, rms):
         span = b-a
         if span < 5 and len(rms) > 6:
             continue
-        start = min(len(rms)-1, a + min(span//3, 6))
-        stop = min(len(rms), a+max(span, 8), a+20)
+        # Shorten the comparison window when subsequent notes are
+        # close enough to contaminate the previous note's partials.
+        fast = pace[a] > .45
+        start = min(len(rms)-1, a + min(span//3, 3 if fast else 6))
+        stop = min(len(rms), a+max(span, 8), a+(11 if fast else 20))
         mag = np.mean(spec[:, start:stop], axis=1)
+        if fast and a >= 9:
+            # Attenuate the preceding chord, preserving common partials.
+            mag = np.maximum(0, mag - 0.75 * spec[:, a-9:a-2].mean(axis=1))
         peak = mag.max()
         band = np.r_[maximum_filter1d(mag, 3), 0.]
         partial = band[np.minimum(pos[:, k], len(mag))]
@@ -307,7 +355,8 @@ def resolve(events, spec, cents, novelty, rms):
         if k < 26 and span < 9 and f < .12*peak:
             continue
         # Reject late fluctuations in the decay if no new local energy arrived.
-        if a >= 6:
+        fresh = fast and growth[k, a:a+9].max() > 0.25 * strongest[a]
+        if a >= 6 and not fresh:
             before = spec[max(0, k*4-1):k*4+2, max(0,a-10):a-3].max()
             background = np.median(novelty[max(0, a-22):a-3])
             if impulses[a] < max(2.7*background, .11*local[a]) and before > .42*f:
@@ -318,7 +367,7 @@ def resolve(events, spec, cents, novelty, rms):
         # rather than removing all octaves or adjacent semitones.
         reject = False
         for other in reversed(accepted):
-            if note['start'] - other['start'] > .12:
+            if note['start'] - other['start'] > (.06 if fast else .12):
                 break
             lower = other['pitch']-21
             if lower == k-1 and note['start'] - other['start'] < .05:

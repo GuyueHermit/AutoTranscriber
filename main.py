@@ -1,4 +1,4 @@
-"""AutoTranscriber 2.1 · local solo piano transcription."""
+"""AutoTranscriber 2.2 · local solo piano transcription."""
 import argparse
 import json
 import os

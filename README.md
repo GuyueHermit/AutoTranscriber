@@ -1,19 +1,19 @@
-# AutoTranscriber 2.1
+# AutoTranscriber 2.2
 
 离线钢琴独奏转录。用多分辨率频谱、琴弦分音模型与非负稀疏优化估计琴键，再单独推断节奏、双手和声部。转录时无需联网、AI 接口、神经网络、训练集或模型权重。
 
 [五线谱样张](reports/four_chords.pdf) · [可编辑的 MusicXML](reports/four_chords.musicxml) · [演奏 MIDI](reports/four_chords.mid) · [对照实验与局限](reports/README.md)
 
-2.1 改进了弱音、相邻半音、重击和音尾检测，减少了钢琴高音区的敲击声误报。记谱时会合并同手和弦中接近的释放时刻，尽量保留长音，减少零碎休止符和多余连线。踏板推断同时检查各键衰减和成组消音。
+2.2 是首个在完整真人钢琴独奏上做版本对照的版本。它按演奏密度调整重击和音尾检测。建议先导出 MusicXML 初稿，再在 MuseScore 中检查时值、错音、分手和踏板。
 
-在 81 个短样例上，2.0 → 2.1 的音高与起音 F1 从 **79.65% 提至 94.57%**。在重新核对起音的 168 音弱奏测试上，从 **71.71% 提至 84.62%**。这些是示例、单键实录及其数字叠加的音符指标。连续弱奏同时要求结束时刻正确时，F1 为 49.36%。实际独奏仍需校对音尾、分手、踏板和节拍。
+**真人录音实测**　最终留出的四段录音上，2.1 → 2.2 起音 F1 为 **47.69% → 50.41%**，同时要求起止正确时为 **12.63% → 18.56%**。新版漏音更少，误报更多。完整 14 段的逐曲结果、标注局限及复现方式见[评测报告](reports/README.md)。其中 10 段用于开发或诊断。录音为公版演奏，标注来自乐谱 MIDI 的时间对齐。
 
 ## 快速开始
 
 建议 Python 3.10–3.14，依赖安装在项目虚拟环境。以下为 Windows PowerShell 示例。
 
 ```powershell
-git clone -b piano-v2 https://github.com/GuyueHermit/AutoTranscriber.git
+git clone https://github.com/GuyueHermit/AutoTranscriber.git
 cd AutoTranscriber
 python -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
@@ -67,7 +67,7 @@ python main.py -i test_audio/four_chords.wav -o results/example --pdf --html
 1. **声学分析**。声道合并时检查反相抵消，去直流并重采样到 24 kHz。每 10 ms 计算一个时刻，使用 512 至 16384 点六种 Hann 窗，按频率选择分辨率。对数轴每半音 4 点，观测从 27.5 Hz 到约 9.4 kHz。短窗给出独立的起音线索。
 2. **琴键字典**。88 个候选基音覆盖 A0–C8。以谱峰圆均值估计全局调音偏移。高音区另加最多 28 音分的渐进伸展。分音使用刚性弦近似 `f_h = h f_1 sqrt((1+B h²)/(1+B))`。音区权重、非谐性和衰减参数采用经验近似。
 3. **多帧求解**。用非负 FISTA 最小化半平方频谱误差、加权 L1 激活和相邻帧差的平方惩罚。静态路径使用 `W_attack H`。动态路径使用 `0.72 W_attack H + W_decay (H * k)`，衰减核在接下来四帧取 0.13、0.08、0.045、0.025。按 12 秒分块，每侧保留最多 320 ms 上下文。静音后的起音以静态解为主，能量连续约 350 ms 后平滑转为动态解。激活与重建谱共享混合权重。
-4. **音符事件**。根据局部能量、频谱平坦度和分音支持筛选琴键。连续发声时用起音前后的谱差找回被强音掩盖的弱音。若同键事件相接且分音继续衰减，就合并为一个音。按每个音自身的衰减跟踪音尾，遇同键重击则截断。
+4. **音符事件**。根据局部能量、频谱平坦度和分音支持筛选琴键。连续发声时用起音前后的谱差找回被强音掩盖的弱音。快速段额外分解相隔 130 ms 的正频谱差，结合各键能量上升，减少把新按键错当成余响的情况。若同键事件相接且分音继续衰减，就合并为一个音。按每个音自身的衰减跟踪音尾，遇同键重击则截断。
 5. **踏板**。追踪跨越多批按键的旧音，检查衰减、共同释放和短窗静音，排除同音重击造成的假释放和通常没有制音器的极高音。输出是开关式 CC64 建议，不修改识别出的音符。混响或手指连奏可能产生误判，稀疏踏板可能漏掉。
 6. **记谱**。局部起音间隔投票、拍点跟踪、强拍评分和调性轮廓给出乐理参数。节拍推断考虑弱起和残缺小节。按音域、手跨度和前后连续性用动态规划分配双手。二进制时值及部分三连音量化、同声部和弦与跨小节延音线写入 MusicXML。三连音仅影响所在声部。极密集段可能缩短旧音尾。
 
@@ -76,8 +76,9 @@ python main.py -i test_audio/four_chords.wav -o results/example --pdf --html
 ```bash
 python -m unittest discover -s tests -v
 python benchmark.py /path/to/wav_midi_pairs --json metrics.json --ablate
+python evaluate_musicnet.py ../piano-pairs --download --split dev --json ../dev.json
 ```
 
-同名 WAV/FLAC 与 MIDI 可放在多层子目录中。复现原版对照、音频来源和逐文件统计见[实验记录](reports/README.md)。本分支只覆盖纯钢琴。旧版分轨、人声和其他实验路径可在 [v1 基线](https://github.com/GuyueHermit/AutoTranscriber/tree/c7b7981f002ba8f136b1d970022424ffce2543a2) 查阅。
+最后一条命令会联网下载三首公版测试录音及其时间标注。普通转录全程离线。同名 WAV/FLAC 与 MIDI 可放在多层子目录中。复现原版对照、音频来源和逐文件统计见[实验记录](reports/README.md)。当前版本只覆盖纯钢琴。旧版分轨、人声和其他实验路径可在 [v1 基线](https://github.com/GuyueHermit/AutoTranscriber/tree/c7b7981f002ba8f136b1d970022424ffce2543a2) 查阅。
 
 程序不会从录音直接知道机械松键时刻或真实踏板深度。节拍、调号、分手与声部是可编辑的推断结果。自由速度、强踏板、远距离录音和连续弱奏需要人工复核。诊断页展示的残差是幅度谱差值。处理长音频时，完整频谱、重建谱和激活矩阵均驻留内存，内存需求随录音时长增长。
