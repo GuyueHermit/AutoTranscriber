@@ -1,7 +1,7 @@
 """Evaluate real solo performances against time-aligned MusicNet note labels.
 
 The engine reads audio only. Labels are used exclusively in the scorer.
-Download is opt-in and limited to ten public-domain piano performances.
+Download is opt-in and limited to fourteen public-domain piano performances.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -26,9 +26,11 @@ PIECES = {
     2305: ("BWV859 Prelude", 65), 2247: ("BWV854 Fugue", 81),
     2303: ("BWV850 Prelude", 92),
     1759: ("D958 III", 194), 1755: ("D784 II", 229), 1768: ("D664 II", 290),
+    2196: ("BWV848 Prelude", 75), 2228: ("BWV851 Prelude", 98),
+    1756: ("D784 III", 371), 1758: ("D958 II", 468),
 }
 SPLITS = {"dev": (2310, 2238, 2207), "test": (2234, 2305, 2247, 2303),
-          "external": (1759, 1755, 1768)}
+          "external": (1759, 1755, 1768), "final": (2196, 2228, 1756, 1758)}
 SOURCE = ("https://huggingface.co/datasets/J1mmymm/MIMuT_Data_v2/resolve/main/"
           "data/musicnet_em/musicnet_yourmt3_16k/")
 

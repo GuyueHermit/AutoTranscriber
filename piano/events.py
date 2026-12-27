@@ -182,7 +182,9 @@ def _pace(novelty):
     hits = np.zeros_like(novelty, dtype=np.float32)
     hits[anchors] = 1.
     count = uniform_filter1d(hits, 151, mode='constant') * 151
-    return uniform_filter1d(np.clip((count-4)/4, 0., 1.), 31)
+    # Isolated chords and room reflections should not enable the dense
+    # decoder. Require sustained activity above four attacks per second.
+    return uniform_filter1d(np.clip((count-6)/2, 0., 1.), 31)
 
 
 def _rise(x, lag=13):
@@ -223,7 +225,9 @@ def extract(spec, act, rms, novelty, cents, duration, sensitivity=1.):
     energy = maximum_filter1d(act.max(axis=0), 11)
     local = maximum_filter1d(energy, 81)
     gate = np.maximum(.008 * act.max(), .027 * local + .087 * energy) / sensitivity
-    gate /= 1 - 0.1 * pace
+    # Raising growth alone also amplifies spurious peaks in reverberant
+    # passages. Raise the activity floor gradually with the same envelope.
+    gate /= 1 - .16 * pace
     curves = uniform_filter1d(evidence(spec, act, cents), 3, axis=1)
     anchors, _ = find_peaks(np.r_[0, novelty, 0], distance=5,
                             height=.045 * maximum_filter1d(np.r_[0, novelty, 0], 85))
